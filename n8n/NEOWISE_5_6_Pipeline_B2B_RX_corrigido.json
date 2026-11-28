@@ -1,0 +1,248 @@
+{
+  "name": "NEOWISE 5.6 - Pipeline B2B RX Unificado | Revisão Segura",
+  "nodes": [
+    {
+      "id": "wh",
+      "name": "1. Webhook NEOWISE Connector",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        200,
+        300
+      ],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "pipeline-b2b-rx",
+        "responseMode": "lastNode",
+        "options": {}
+      },
+      "webhookId": "neowise-rx-unificado"
+    },
+    {
+      "id": "norm",
+      "name": "2. Normalizar Lead B2B",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        400,
+        300
+      ],
+      "parameters": {
+        "jsCode": "const b = $input.first().json.body ?? {};\nconst headers = $input.first().json.headers ?? {};\nconst str = v => String(v ?? '').trim();\nconst cnpj = str(b.cnpj).replace(/\\D/g,'');\nconst domain = str(b.dominio).toLowerCase().replace(/^https?:\\/\\//,'').replace(/\\/.*$/,'');\nconst domainOk = /^(?=.{4,253}$)[a-z0-9-]+(?:\\.[a-z0-9-]+)+$/.test(domain);\nconst checkCnpj = s => {\n if (!/^\\d{14}$/.test(s) || /^(\\d)\\1{13}$/.test(s)) return false;\n const d=(len,weights)=> {const sum=[...s.slice(0,len)].reduce((a,x,i)=>a+Number(x)*weights[i],0); const rem=sum%11; return rem<2?0:11-rem};\n return d(12,[5,4,3,2,9,8,7,6,5,4,3,2])===Number(s[12]) &&\n d(13,[6,5,4,3,2,9,8,7,6,5,4,3,2])===Number(s[13]);\n};\nconst errors=[];\nif(!str(b.empresa)) errors.push('EMPRESA_AUSENTE');\nif(!checkCnpj(cnpj)) errors.push('CNPJ_INVALIDO');\nif(!domainOk) errors.push('DOMINIO_INVALIDO');\nconst allowed = String($env.NEOWISE_ALLOWED_DOMAINS ?? '').toLowerCase().split(',').map(s=>s.trim()).filter(Boolean);\nconst token = str($env.NEOWISE_WEBHOOK_TOKEN);\nconst headerToken = str(headers['x-neowise-token']);\nconst authOk = token.length>=24 && headerToken===token;\nconst allowedDomain = allowed.includes(domain);\nif(!authOk) errors.push('NAO_AUTORIZADO');\nif(!allowedDomain) errors.push('DOMINIO_FORA_DA_LISTA_AUTORIZADA');\nif(b.osint_autorizado!==true) errors.push('AUTORIZACAO_EXPRESSA_AUSENTE');\nreturn [{json:{\n empresa:str(b.empresa),cnpj,dominio:domain,municipio:str(b.municipio_obra)||'Sarapuí',\n sede_municipio:str(b.sede_municipio),obra_id:str(b.obra_id),url_fonte:str(b.url_fonte),\n oferta_cfr:str(b.oferta_cfr),oferta_mro:str(b.oferta_mro),\n telefone_corporativo:str(b.telefone_corporativo),email_corporativo:str(b.email_corporativo),\n erros:errors,apto_consulta:errors.length===0,\n opt_out:b.opt_out===true\n}}];"
+      }
+    },
+    {
+      "id": "gate",
+      "name": "3. Gate de autorização defensiva",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        600,
+        300
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "authcheck",
+              "leftValue": "={{ $json.apto_consulta }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "osint",
+      "name": "4. OSINT autorizado",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        840,
+        160
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $env.NEOWISE_OSINT_API_URL }}",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "domain",
+              "value": "={{ $json.dominio }}"
+            },
+            {
+              "name": "q",
+              "value": "={{ $json.empresa }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "continueOnFail": true
+    },
+    {
+      "id": "audit",
+      "name": "5. Auditoria autorizada",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        840,
+        420
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.NEOWISE_AUDIT_API_URL }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ domain: $json.dominio, cnpj: $json.cnpj, scope: 'authorized' }) }}",
+        "options": {
+          "timeout": 20000
+        }
+      },
+      "continueOnFail": true
+    },
+    {
+      "id": "merge",
+      "name": "6. Consolidar resultados",
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3,
+      "position": [
+        1080,
+        300
+      ],
+      "parameters": {
+        "mode": "combine",
+        "combineBy": "combineByPosition",
+        "options": {}
+      }
+    },
+    {
+      "id": "answer",
+      "name": "7. Resposta NEOWISE segura",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1300,
+        300
+      ],
+      "parameters": {
+        "jsCode": "const base=$('2. Normalizar Lead B2B').first().json;\nconst o=$('4. OSINT autorizado').first().json ?? {};\nconst a=$('5. Auditoria autorizada').first().json ?? {};\nconst osint=(o.data && typeof o.data==='object')?o.data:o;\nconst audit=(a.data && typeof a.data==='object')?a.data:a;\nconst broken=!!o.error || !!a.error;\nconst hits=Number(audit.findings_count);\nconst finds=Number.isFinite(hits)?hits:null;\nconst links=Array.isArray(osint.links)?osint.links.filter(x=>typeof x==='string' && /^https?:\\/\\//.test(x)).slice(0,25):[];\nconst msg='Olá! Sou João Paulo, da CFR Locadora e Cordeiro Máquinas. Conheci a atuação da '+base.empresa+' na região de '+base.municipio+'. Como vocês atendem à demanda de equipamentos complementares e suprimentos de manutenção? Podemos agendar uma conversa para levantar a necessidade e preparar uma cotação? Caso prefiram não receber abordagens comerciais, basta informar.';\nreturn [{json:{\n status:broken?'VERIFICACAO_PENDENTE':'CONSULTA_TECNICA_REALIZADA_SEM_VALIDACAO_DE_NEGOCIO',\n empresa:{nome:base.empresa,cnpj:base.cnpj,municipio:base.municipio,sede_municipio:base.sede_municipio||null,dominio:base.dominio},\n evidencias:{cnpj_formato_valido:true,cnpj_ativo:'NAO_VERIFICADO',recuperacao_judicial:'NAO_VERIFICADO',credito_risco:'NAO_AVALIADO',exposicao:broken?'NAO_VERIFICADO':finds===null?'SEM_DADO':finds>0?'ACHADOS_A_VALIDAR':'SEM_ACHADOS_REPORTADOS_NAO_GARANTE_SEGURANCA',achados_reportados:finds,links},\n logistica:{prioridade:'MEDIA/PENDENTE',dor_frete:'NAO_VERIFICADA'},\n proposta:{cnpj_cfr:'23.873.844/0001-42',cnpj_cordeiro:'71.449.201/0003-80',locacao_cfr:base.oferta_cfr||'A DEFINIR',suprimentos_mro:base.oferta_mro||'A DEFINIR',preco:'A COTAR',prazo:'A CONFIRMAR',disponibilidade:'A CONFIRMAR',frete:'SEPARADO',condicoes:'A NEGOCIAR',faturamento:'SEPARADO',comissao_devida:0,receita_liquidada:0},\n fila_whatsapp:{chave_dedupe:[base.cnpj,base.obra_id||'EMPRESA'].join(':'),mensagem_rascunho:msg,status:base.opt_out?'BLOQUEADO_OPT_OUT':'PENDENTE_CONTATO_VALIDADO_E_APROVACAO',telefone_validado:false,revisao_humana:false,aprovacao_humana:false,enviado:false}\n}}];"
+      }
+    },
+    {
+      "id": "blocked",
+      "name": "8. Resposta sem autorização",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        850,
+        610
+      ],
+      "parameters": {
+        "jsCode": "const b=$input.first().json; return [{json:{status:'PENDENTE_VALIDACAO_OU_AUTORIZACAO',empresa:b.empresa,cnpj:b.cnpj,erros:b.erros,osint_executado:false,whatsapp_enviado:false,fila_whatsapp:{estado:'BLOQUEADA',motivo:b.erros},comissao_devida:0}}];"
+      }
+    }
+  ],
+  "connections": {
+    "1. Webhook NEOWISE Connector": {
+      "main": [
+        [
+          {
+            "node": "2. Normalizar Lead B2B",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "2. Normalizar Lead B2B": {
+      "main": [
+        [
+          {
+            "node": "3. Gate de autorização defensiva",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "3. Gate de autorização defensiva": {
+      "main": [
+        [
+          {
+            "node": "4. OSINT autorizado",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "5. Auditoria autorizada",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "8. Resposta sem autorização",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "4. OSINT autorizado": {
+      "main": [
+        [
+          {
+            "node": "6. Consolidar resultados",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "5. Auditoria autorizada": {
+      "main": [
+        [
+          {
+            "node": "6. Consolidar resultados",
+            "type": "main",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "6. Consolidar resultados": {
+      "main": [
+        [
+          {
+            "node": "7. Resposta NEOWISE segura",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveDataErrorExecution": "none",
+    "saveDataSuccessExecution": "none"
+  },
+  "active": false
+}
